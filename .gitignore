@@ -1,0 +1,40 @@
+# Gradle
+gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+.gradle/
+*.iml
+.vscode/
+.local.properties
+
+# Android
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# Keystore
+*.jks
+*.keystore
+
+# Generated files
+/gen/
+/out/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+.claude/
+.multica/
+.agent_context/
+
+# Python local environment and cache
+.venv/
+__pycache__/
+
+dist/
+ooutput/
