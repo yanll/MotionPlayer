@@ -41,14 +41,6 @@ struct MotionPlayerApp: App {
         }
         .windowResizability(.contentSize)
 
-        if #available(macOS 15.0, *) {
-            debugWindow.windowManagerRole(.principal)
-        } else {
-            debugWindow
-        }
-    }
-
-    private var debugWindow: some Scene {
         Window("实时音频调试台", id: "effect") {
             DebugConsoleView()
                 .environmentObject(model)
@@ -362,17 +354,22 @@ final class PlayerModel: ObservableObject {
     }
 }
 
+
 private extension View {
     @ViewBuilder
     func windowInteractions(for role: WindowSetup.Role) -> some View {
         if #available(macOS 15.0, *) {
-            self.windowResizeBehavior(role == .controlPanel ? .disabled : .enabled)
-                .windowFullScreenBehavior(role == .controlPanel ? .disabled : .enabled)
+            if role == .controlPanel {
+                self.windowResizeBehavior(.disabled).windowFullScreenBehavior(.disabled)
+            } else {
+                self.windowResizeBehavior(.enabled).windowFullScreenBehavior(.enabled)
+            }
         } else {
             self
         }
     }
 }
+
 private struct WindowSetup: NSViewRepresentable {
     enum Role { case controlPanel, debugConsole }
     let role: Role
@@ -413,22 +410,17 @@ private struct WindowSetup: NSViewRepresentable {
             shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 self?.handleShortcut(event) == true ? nil : event
             }
-            // 旧系统没有 SwiftUI 窗口角色；在窗口完成挂载后设置原生全屏行为。
+            var behavior = window.collectionBehavior
             if role == .debugConsole {
-                if #unavailable(macOS 15.0) {
-                    DispatchQueue.main.async { [weak window] in
-                        guard let window else { return }
-                        var behavior = window.collectionBehavior
-                        behavior.subtract([.fullScreenNone, .fullScreenAuxiliary, .fullScreenDisallowsTiling])
-                        behavior.insert(.fullScreenPrimary)
-                        window.collectionBehavior = behavior
-                    }
-                }
+                window.styleMask.insert(.resizable)
+                behavior.subtract([.fullScreenNone, .fullScreenAuxiliary, .fullScreenDisallowsTiling])
+                behavior.insert(.fullScreenPrimary)
+                window.collectionBehavior = behavior
+                window.standardWindowButton(.zoomButton)?.isEnabled = true
                 return
             }
 
             window.styleMask.remove(.resizable)
-            var behavior = window.collectionBehavior
             behavior.subtract([.fullScreenPrimary, .fullScreenAuxiliary, .fullScreenAllowsTiling])
             behavior.formUnion([.fullScreenNone, .fullScreenDisallowsTiling])
             window.collectionBehavior = behavior
