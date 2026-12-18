@@ -94,16 +94,7 @@ private final class ControlPanelWindow: PlayerWindow {
 
         let bar = PanelTitleBar(frame: NSRect(x: 0, y: size.height, width: size.width, height: 32))
         root.addSubview(bar)
-        let style: StyleMask = [.titled, .closable, .miniaturizable]
-        func addButton(_ kind: ButtonType, action: Selector, x: CGFloat) {
-            guard let button = NSWindow.standardWindowButton(kind, for: style) else { return }
-            button.target = self
-            button.action = action
-            button.setFrameOrigin(NSPoint(x: x, y: (bar.bounds.height - button.frame.height) / 2))
-            bar.addSubview(button)
-        }
-        addButton(.closeButton, action: #selector(performClose(_:)), x: 10)
-        addButton(.miniaturizeButton, action: #selector(performMiniaturize(_:)), x: 33)
+        bar.installButtons(for: self)
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 13, weight: .semibold)
         label.textColor = .secondaryLabelColor
@@ -118,6 +109,51 @@ private final class ControlPanelWindow: PlayerWindow {
 }
 
 private final class PanelTitleBar: NSView {
+    private let symbols = CAShapeLayer()
+
+    func installButtons(for panel: ControlPanelWindow) {
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
+        guard let close = NSWindow.standardWindowButton(.closeButton, for: style),
+              let minimize = NSWindow.standardWindowButton(.miniaturizeButton, for: style) else { return }
+        close.action = #selector(NSWindow.performClose(_:))
+        minimize.action = #selector(NSWindow.performMiniaturize(_:))
+        for (button, x) in [(close, CGFloat(10)), (minimize, CGFloat(33))] {
+            button.target = panel
+            button.setFrameOrigin(NSPoint(x: x, y: bounds.midY - button.frame.height / 2))
+            addSubview(button)
+        }
+
+        // 自建标题栏共享一个悬浮区。图层不拦截点击，两按钮之间移动时符号也不会闪烁。
+        let group = close.frame.union(minimize.frame)
+        addTrackingArea(NSTrackingArea(rect: group, options: [.mouseEnteredAndExited, .activeAlways],
+                                       owner: self, userInfo: nil))
+        wantsLayer = true
+        symbols.frame = bounds
+        symbols.path = Self.symbolPath(close: close.frame, minimize: minimize.frame)
+        symbols.lineWidth = 1.5
+        symbols.lineCap = .round
+        symbols.fillColor = nil
+        symbols.strokeColor = CGColor(gray: 0, alpha: 0.68)
+        symbols.zPosition = 1
+        symbols.isHidden = true
+        symbols.actions = ["hidden": NSNull()]
+        layer?.addSublayer(symbols)
+    }
+
+    static func symbolPath(close: CGRect, minimize: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        for offset: CGFloat in [-2.5, 2.5] {
+            path.move(to: CGPoint(x: close.midX - 2.5, y: close.midY - offset))
+            path.addLine(to: CGPoint(x: close.midX + 2.5, y: close.midY + offset))
+        }
+        path.move(to: CGPoint(x: minimize.midX - 3.5, y: minimize.midY))
+        path.addLine(to: CGPoint(x: minimize.midX + 3.5, y: minimize.midY))
+        return path
+    }
+
+    override func mouseEntered(with event: NSEvent) { symbols.isHidden = false }
+    override func mouseExited(with event: NSEvent) { symbols.isHidden = true }
+
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)
     }
