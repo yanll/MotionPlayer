@@ -3,12 +3,24 @@ import AVFoundation
 import Accelerate
 import Foundation
 
+enum AnalysisConfig {
+    // FFT：每次用 2048 个采样点分析频谱。48 kHz 下覆盖 42.7 ms，频点间距约 23.4 Hz。
+    static let fftSize = 2048
+    // HOP：每前进 256 个采样点分析一次，48 kHz 下间隔约 5.3 ms，相邻窗口重叠 87.5%。
+    static let hopSize = 256
+    // BANDS：把 20 Hz 到 20 kHz 分成八段，按频率从低到高对应调试台的电平条。
+    static let bandsHz: [(Double, Double)] = [(20, 60), (60, 150), (150, 250), (250, 500), (500, 2_000), (2_000, 4_000), (4_000, 8_000), (8_000, 20_000)]
+    static let displayHz = 60
+    // HISTORY：趋势图保存的是界面帧，按每秒 60 帧保留约 8 秒，而非 480 个 FFT 窗口。
+    static let historyFrames = displayHz * 8
+}
+
 struct RealtimeAudioFeatures: Sendable {
     var timestamp: TimeInterval = 0
     var sampleRate: Double = 0
     var channelCount: Int = 0
     var bufferSize: Int = 0
-    var fftSize: Int = 2048
+    var fftSize: Int = AnalysisConfig.fftSize
     var latencyMilliseconds: Double = 0
 
     var peak: Double = 0
@@ -55,6 +67,7 @@ final class RealtimeAudioAnalyzer {
 
     private let fftSize: Int
     private let hopSize: Int
+    private let analysisWindow: [Float]
     private var fftSetup: FFTSetup?
     private var sampleRate: Double = 48_000
     private var channelCount = 2
@@ -71,17 +84,17 @@ final class RealtimeAudioAnalyzer {
     private var beatIntervals: [Double] = []
     private var lastOnsetTime: TimeInterval?
     private var lastBeatTime: TimeInterval?
+    private var lastBeatPulseStrength: Double = 0
     private var lastFeatureTime: TimeInterval = 0
-    private var lastSpectrum: [Double]
-    private var waveformHistory: [Double] = []
 
-    init(fftSize: Int = 2048, hopSize: Int = 512) {
+    init(fftSize: Int = AnalysisConfig.fftSize, hopSize: Int = AnalysisConfig.hopSize) {
         self.fftSize = fftSize
         self.hopSize = hopSize
+        var window = [Float](repeating: 0, count: fftSize)
+        vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        analysisWindow = window
         sampleHistory = Array(repeating: 0, count: fftSize)
         previousMagnitudes = Array(repeating: 0, count: fftSize / 2)
-        lastSpectrum = Array(repeating: 0, count: 96)
-        waveformHistory.reserveCapacity(512)
         fftSetup = vDSP_create_fftsetup(vDSP_Length(log2(Float(fftSize))), FFTRadix(kFFTRadix2))
     }
 
@@ -105,8 +118,8 @@ final class RealtimeAudioAnalyzer {
         beatIntervals.removeAll(keepingCapacity: true)
         lastOnsetTime = nil
         lastBeatTime = nil
+        lastBeatPulseStrength = 0
         lastFeatureTime = 0
-        waveformHistory.removeAll(keepingCapacity: true)
     }
 
     func process(buffer: AVAudioPCMBuffer, timestamp: TimeInterval) {
@@ -150,7 +163,6 @@ final class RealtimeAudioAnalyzer {
         mediumEnergy += (fastTarget - mediumEnergy) * (fastTarget > mediumEnergy ? 0.16 : 0.045)
         slowEnergy += (fastTarget - slowEnergy) * 0.018
 
-        appendWaveform(blockRMS)
         if hopAccumulator >= hopSize && historyCount >= fftSize {
             hopAccumulator = 0
             let features = analyzeWindow(
@@ -166,10 +178,6 @@ final class RealtimeAudioAnalyzer {
         }
     }
 
-    private func appendWaveform(_ value: Double) {
-        waveformHistory.append(value)
-        if waveformHistory.count > 240 { waveformHistory.removeFirst(waveformHistory.count - 240) }
-    }
 
     private func analyzeWindow(timestamp: TimeInterval, peak: Double, rms: Double, leftRMS: Double, rightRMS: Double, stereoWidth: Double, correlation: Double) -> RealtimeAudioFeatures {
         guard let fftSetup else { return RealtimeAudioFeatures() }
@@ -178,40 +186,35 @@ final class RealtimeAudioAnalyzer {
             let sourceIndex = (historyWriteIndex + index) % fftSize
             input[index] = sampleHistory[sourceIndex]
         }
-        var window = [Float](repeating: 0, count: fftSize)
-        vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
-        vDSP_vmul(input, 1, window, 1, &input, 1, vDSP_Length(fftSize))
-
-        var real = [Float](repeating: 0, count: fftSize / 2)
-        var imaginary = [Float](repeating: 0, count: fftSize / 2)
-        var magnitudes = [Float](repeating: 0, count: fftSize / 2)
-        real.withUnsafeMutableBufferPointer { realBuffer in
-            imaginary.withUnsafeMutableBufferPointer { imaginaryBuffer in
-                var split = DSPSplitComplex(realp: realBuffer.baseAddress!, imagp: imaginaryBuffer.baseAddress!)
-                input.withUnsafeBufferPointer { inputBuffer in
-                    inputBuffer.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftSize / 2) { packed in
-                        vDSP_ctoz(packed, 2, &split, 1, vDSP_Length(fftSize / 2))
-                    }
-                }
-                vDSP_fft_zrip(fftSetup, &split, 1, vDSP_Length(log2(Float(fftSize))), FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(fftSize / 2))
-            }
-        }
+        // 显示频谱使用原始 PCM；瞬态检测使用独立的加窗频谱，避免相位泄漏造成误触发。
+        let rawMagnitudes = fftMagnitudes(input, setup: fftSetup)
+        var analysisInput = input
+        vDSP_vmul(analysisInput, 1, analysisWindow, 1, &analysisInput, 1, vDSP_Length(fftSize))
+        var magnitudes = fftMagnitudes(analysisInput, setup: fftSetup)
 
         let scale = 1.0 / Float(fftSize)
-        for index in magnitudes.indices { magnitudes[index] = sqrt(max(0, magnitudes[index])) * scale * 2 }
+        for index in rawMagnitudes.indices { magnitudes[index] = sqrt(max(0, magnitudes[index])) * scale * 2 }
+        var displayMagnitudes = rawMagnitudes
+        for index in displayMagnitudes.indices { displayMagnitudes[index] = sqrt(max(0, displayMagnitudes[index])) * scale * 2 }
         let binHz = sampleRate / Double(fftSize)
         let frequencyLimit = min(20_000.0, sampleRate / 2)
         let maxBin = min(magnitudes.count - 1, max(1, Int(frequencyLimit / binHz)))
-        let bandsHz: [(Double, Double)] = [(20, 60), (60, 150), (150, 250), (250, 500), (500, 2_000), (2_000, 4_000), (4_000, 8_000), (8_000, 20_000)]
+        let bandsHz = AnalysisConfig.bandsHz
         var bands = [Double](repeating: 0, count: bandsHz.count)
         for band in bandsHz.indices {
             let low = max(1, Int(bandsHz[band].0 / binHz))
             let high = min(maxBin, max(low, Int(bandsHz[band].1 / binHz)))
             if low <= high {
-                var value: Float = 0
-                vDSP_maxv(Array(magnitudes[low...high]), 1, &value, vDSP_Length(high - low + 1))
-                bands[band] = min(1, Double(value) * 8.0)
+                var sum: Float = 0
+                var peak: Float = 0
+                for index in low...high {
+                    let magnitude = magnitudes[index]
+                    sum += magnitude
+                    peak = max(peak, magnitude)
+                }
+                let width = Float(high - low + 1)
+                let value = (sum / width) * 0.75 + peak * 0.25
+                bands[band] = softClip(Double(value) * 8.0)
             }
         }
 
@@ -248,23 +251,40 @@ final class RealtimeAudioAnalyzer {
         previousEnergy = energy
         let onset = min(1, normalizedFlux * 1.8 + delta * 2.2)
         let hitBands = [bands[0] + bands[1], bands[3] + bands[4], bands[6] + bands[7]].map { min(1, max(0, $0)) }
-        let punch = min(1, hitBands[0] * 0.62 + onset * 0.72)
+        // punch 只在低频能量伴随变化时出现，持续低音本身不再被当成瞬态。
+        let punch = min(1, onset * 0.82 + delta * 0.35 + hitBands[0] * onset * 0.22)
 
-        let beatDetected = onset > max(0.24, activityThreshold())
+        let threshold = max(0.24, activityThreshold())
+        let canTriggerBeat = lastOnsetTime.map { timestamp - $0 > 0.25 } ?? true
+        let beatDetected = onset > threshold && canTriggerBeat
         var bpm = estimateBPM(timestamp: timestamp, beatDetected: beatDetected)
         if bpm < 1 { bpm = 0 }
-        let interval = bpm > 0 ? 60 / bpm : 0.5
-        let phase = interval > 0 ? (timestamp.truncatingRemainder(dividingBy: interval) / interval) : 0
-        let lastBeatDistance = lastBeatTime.map { timestamp - $0 } ?? 999
-        let pulse = lastBeatDistance < 0.35 ? exp(-lastBeatDistance * 8) * min(1, onset + 0.35) : 0
-        if beatDetected { lastBeatTime = timestamp }
+        let phase: Double
+        if bpm > 0, let lastBeatTime {
+            let interval = 60 / bpm
+            let elapsed = max(0, timestamp - lastBeatTime)
+            phase = elapsed.truncatingRemainder(dividingBy: interval) / interval
+        } else {
+            phase = 0
+        }
+        let pulse: Double
+        if beatDetected {
+            lastBeatTime = timestamp
+            lastBeatPulseStrength = min(1, onset + 0.35)
+            pulse = lastBeatPulseStrength
+        } else if let lastBeatTime {
+            let lastBeatDistance = timestamp - lastBeatTime
+            pulse = lastBeatDistance < 0.35 ? lastBeatPulseStrength * exp(-lastBeatDistance * 8) : 0
+        } else {
+            pulse = 0
+        }
 
         fastEnergy = fastEnergy.isFinite ? fastEnergy : energy
         mediumEnergy = mediumEnergy.isFinite ? mediumEnergy : energy
         slowEnergy = slowEnergy.isFinite ? slowEnergy : energy
         let silence = rms < 0.002 && peak < 0.008
         let bandDB = bands.map { $0 > 0 ? max(-78, 20 * log10($0)) : -78 }
-        let spectrum = makeLogSpectrum(magnitudes: magnitudes, maxBin: maxBin, binHz: binHz)
+        let spectrum = makeRawSpectrum(magnitudes: displayMagnitudes, maxBin: maxBin)
         let waveform = makeWaveform()
         let peakDB = max(-78, 20 * log10(max(0.000_01, peak)))
         let rmsDB = max(-78, 20 * log10(max(0.000_01, rms)))
@@ -314,31 +334,53 @@ final class RealtimeAudioAnalyzer {
         )
     }
 
-    private func makeLogSpectrum(magnitudes: [Float], maxBin: Int, binHz: Double) -> [Double] {
-        let outputCount = 96
-        var output = [Double](repeating: 0, count: outputCount)
-        let minFrequency = 25.0
-        let maxFrequency = max(200, min(20_000.0, sampleRate / 2))
-        for index in 0..<outputCount {
-            let a = minFrequency * pow(maxFrequency / minFrequency, Double(index) / Double(outputCount))
-            let b = minFrequency * pow(maxFrequency / minFrequency, Double(index + 1) / Double(outputCount))
-            let low = max(1, min(maxBin, Int(a / binHz)))
-            let high = max(low, min(maxBin, Int(b / binHz)))
-            var value: Float = 0
-            vDSP_maxv(Array(magnitudes[low...high]), 1, &value, vDSP_Length(high - low + 1))
-            output[index] = min(1, Double(value) * 8)
+    private func fftMagnitudes(_ input: [Float], setup: FFTSetup) -> [Float] {
+        var real = [Float](repeating: 0, count: fftSize / 2)
+        var imaginary = [Float](repeating: 0, count: fftSize / 2)
+        var magnitudes = [Float](repeating: 0, count: fftSize / 2)
+        real.withUnsafeMutableBufferPointer { realBuffer in
+            imaginary.withUnsafeMutableBufferPointer { imaginaryBuffer in
+                var split = DSPSplitComplex(realp: realBuffer.baseAddress!, imagp: imaginaryBuffer.baseAddress!)
+                input.withUnsafeBufferPointer { inputBuffer in
+                    inputBuffer.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: fftSize / 2) { packed in
+                        vDSP_ctoz(packed, 2, &split, 1, vDSP_Length(fftSize / 2))
+                    }
+                }
+                vDSP_fft_zrip(setup, &split, 1, vDSP_Length(log2(Float(fftSize))), FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(fftSize / 2))
+            }
         }
-        lastSpectrum = output
-        return output
+        return magnitudes
+    }
+
+    private func makeRawSpectrum(magnitudes: [Float], maxBin: Int) -> [Double] {
+        // 直接返回当前 FFT 帧的幅值 bin，不做分组、平滑、软压缩或视觉重映射。
+        guard maxBin >= 1 else { return [] }
+        return magnitudes[1...maxBin].map(Double.init)
     }
 
     private func makeWaveform() -> [Double] {
-        guard !waveformHistory.isEmpty else { return Array(repeating: 0, count: 96) }
-        let count = 96
-        return (0..<count).map { index in
-            let source = Int(Double(index) / Double(count) * Double(waveformHistory.count))
-            return waveformHistory[min(waveformHistory.count - 1, source)]
+        // 示波器显示最近 20 ms 的原始 PCM，保留正负振幅，不再显示 RMS 包络。
+        let windowSamples = max(1, Int((sampleRate * 0.020).rounded()))
+        let sampleCount = min(historyCount, windowSamples)
+        guard sampleCount > 1 else { return [] }
+
+        var dcSum = 0.0
+        let first = (historyWriteIndex - sampleCount + fftSize) % fftSize
+        for offset in 0..<sampleCount {
+            dcSum += Double(sampleHistory[(first + offset) % fftSize])
         }
+        let dc = dcSum / Double(sampleCount)
+        let pointCount = min(480, sampleCount)
+
+        return (0..<pointCount).map { index in
+            let position = pointCount == 1 ? 0 : Int(Double(index) * Double(sampleCount - 1) / Double(pointCount - 1))
+            return Double(sampleHistory[(first + position) % fftSize]) - dc
+        }
+    }
+
+    private func softClip(_ value: Double) -> Double {
+        value / (1 + value)
     }
 
     private func activityThreshold() -> Double {
@@ -440,18 +482,86 @@ final class AudioWorker: Sendable {
         analyzer.reset(sampleRate: rate, channelCount: 2)
         analyzer.onFeatures = publish
         let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
-        let hop = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+        let hop = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(AnalysisConfig.hopSize))!
         var frame: Int64 = 0
         timer.setEventHandler {
-            for _ in 0..<8 {
-                guard inbox.pull(into: hop) else { break }
-                frame += 512
-                analyzer.process(buffer: hop, timestamp: Double(frame) / rate)
-            }
+            // 每次只处理一个 hop，并按采样率定时，避免 tap 一次交付大块数据时把多个波形更新挤在同一轮里。
+            guard inbox.pull(into: hop) else { return }
+            frame += Int64(hop.frameLength)
+            analyzer.process(buffer: hop, timestamp: Double(frame) / rate)
         }
-        timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+        let hopNanoseconds = max(1, Int(Double(AnalysisConfig.hopSize) / rate * 1_000_000_000))
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(hopNanoseconds), leeway: .microseconds(250))
         timer.resume()
         return timer
+    }
+}
+
+// 文件分析使用独立读指针。计时器只负责唤醒，进度始终由播放器决定。
+enum FileAnalysisClock {
+    static func start(url: URL, start: AVAudioFramePosition,
+                      elapsed: @escaping @Sendable () -> TimeInterval?,
+                      publish: @escaping @Sendable (RealtimeAudioFeatures) -> Void,
+                      failure: @escaping @Sendable (String) -> Void) -> DispatchSourceTimer {
+        let queue = DispatchQueue(label: "MotionPlayer.fileAnalysis", qos: .userInitiated)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        // 与系统分析一样，所有可变状态只在此串行队列中使用。
+        var reader: FileAnalysisReader?
+        var failed = false
+        timer.setEventHandler {
+            guard !failed, let seconds = elapsed(), seconds > 0 else { return }
+            do {
+                if reader == nil {
+                    reader = try FileAnalysisReader(url: url, start: start, publish: publish)
+                }
+                try reader?.advance(to: seconds)
+            } catch {
+                failed = true
+                failure(error.localizedDescription)
+            }
+        }
+        timer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .microseconds(500))
+        timer.resume()
+        return timer
+    }
+}
+
+final class FileAnalysisReader {
+    private let file: AVAudioFile
+    private let start: AVAudioFramePosition
+    private let rate: Double
+    private let hop: AVAudioPCMBuffer
+    private let analyzer = RealtimeAudioAnalyzer()
+
+    init(url: URL, start: AVAudioFramePosition,
+         publish: @escaping @Sendable (RealtimeAudioFeatures) -> Void) throws {
+        let input = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let format = input.processingFormat
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(AnalysisConfig.hopSize))
+        else { throw InputFailure("无法创建本地音频分析缓冲区。") }
+        file = input
+        self.start = start
+        rate = format.sampleRate
+        hop = buffer
+        input.framePosition = start
+        analyzer.reset(sampleRate: rate, channelCount: Int(format.channelCount))
+        analyzer.onFeatures = publish
+    }
+
+    func advance(to elapsed: TimeInterval) throws {
+        let step = AVAudioFramePosition(hop.frameCapacity)
+        let target = min(file.length, start + AVAudioFramePosition(elapsed * rate))
+        let window = AVAudioFramePosition(AnalysisConfig.fftSize)
+        // 队列长时间未运行时只重建当前 FFT 窗，不回放过时的脉冲。
+        if target - file.framePosition > max(2 * window, AVAudioFramePosition(rate * 0.08)) {
+            file.framePosition = start + (target - start) / step * step - window
+            analyzer.reset(sampleRate: rate, channelCount: Int(hop.format.channelCount))
+        }
+        while target - file.framePosition >= step {
+            try file.read(into: hop, frameCount: hop.frameCapacity)
+            guard hop.frameLength == hop.frameCapacity else { break }
+            analyzer.process(buffer: hop, timestamp: Double(file.framePosition) / rate)
+        }
     }
 }
 
