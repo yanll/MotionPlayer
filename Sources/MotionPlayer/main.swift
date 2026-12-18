@@ -4,43 +4,122 @@ import SwiftUI
 import UniformTypeIdentifiers
 import QuartzCore
 
+@main
 @MainActor
-private final class AppMenuDelegate: NSObject, NSApplicationDelegate {
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        clearMainMenu()
-    }
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        clearMainMenu()
-        // SwiftUI 会在启动流程后尝试建立默认菜单；启动完成后再清空一次，避免留下任何自动菜单。
-        DispatchQueue.main.async { [weak self] in self?.clearMainMenu() }
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) {
-        clearMainMenu()
-    }
-
-
-    private func clearMainMenu() {
-        // 直接替换为没有任何顶级菜单的 NSMenu，不隐藏、不监听、不保留自动插入的菜单。
-        NSApp.mainMenu = NSMenu()
+enum MotionPlayerApp {
+    static func main() {
+        let application = NSApplication.shared
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        application.setActivationPolicy(.regular)
+        withExtendedLifetime(delegate) { application.run() }
     }
 }
 
-@main
-struct MotionPlayerApp: App {
-    @NSApplicationDelegateAdaptor(AppMenuDelegate.self) private var menuDelegate
-    @StateObject private var model = PlayerModel()
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let model = PlayerModel()
+    private var panel: NSWindow?
 
-    var body: some Scene {
-        WindowGroup {
-            ControlPanelView()
-                .environmentObject(model)
-                .background(WindowSetup())
-                .frame(width: 800, height: 600)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 只保留不可交互的应用名称，不创建子菜单或自动命令。
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let name = menu.addItem(withTitle: "MotionPlayer", action: nil, keyEquivalent: "")
+        name.isEnabled = false
+        NSApp.mainMenu = menu
+
+        let window = ControlPanelWindow(model: model)
+        panel = window
+        window.delegate = self
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        panel?.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.terminate(nil)
+    }
+}
+
+// 没有“窗口”菜单，两个窗口分别处理自己的快捷键，避免关闭调试台时退出应用。
+private class PlayerWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard isKeyWindow, attachedSheet == nil, modifiers == .command else { return super.performKeyEquivalent(with: event) }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "w": if !event.isARepeat { performClose(nil) }
+        case "m": if !event.isARepeat { performMiniaturize(nil) }
+        default: return super.performKeyEquivalent(with: event)
         }
-        .windowResizability(.contentSize)
-        .commandsRemoved()
+        return true
+    }
+}
+
+// 控制面板自建标题栏，只创建关闭和最小化按钮，不给禁用的缩放按钮留位置。
+private final class ControlPanelWindow: PlayerWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    init(model: PlayerModel) {
+        let size = NSSize(width: 800, height: 600)
+        let frame = NSRect(x: 0, y: 0, width: size.width, height: size.height + 32)
+        super.init(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        title = "MotionPlayer"
+        isReleasedWhenClosed = false
+        appearance = NSAppearance(named: .darkAqua)
+        collectionBehavior = [.fullScreenNone, .fullScreenDisallowsTiling]
+        tabbingMode = .disallowed
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        minSize = frame.size
+        maxSize = frame.size
+
+        let root = NSView(frame: frame)
+        root.wantsLayer = true
+        root.layer?.cornerRadius = 16
+        root.layer?.masksToBounds = true
+        root.layer?.backgroundColor = NSColor(calibratedWhite: 0.16, alpha: 1).cgColor
+        contentView = root
+        let content = NSHostingView(rootView: ControlPanelView().environmentObject(model))
+        content.sizingOptions = []
+        content.frame = NSRect(origin: .zero, size: size)
+        root.addSubview(content)
+
+        let bar = PanelTitleBar(frame: NSRect(x: 0, y: size.height, width: size.width, height: 32))
+        root.addSubview(bar)
+        let style: StyleMask = [.titled, .closable, .miniaturizable]
+        func addButton(_ kind: ButtonType, action: Selector, x: CGFloat) {
+            guard let button = NSWindow.standardWindowButton(kind, for: style) else { return }
+            button.target = self
+            button.action = action
+            button.setFrameOrigin(NSPoint(x: x, y: (bar.bounds.height - button.frame.height) / 2))
+            bar.addSubview(button)
+        }
+        addButton(.closeButton, action: #selector(performClose(_:)), x: 10)
+        addButton(.miniaturizeButton, action: #selector(performMiniaturize(_:)), x: 33)
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        label.sizeToFit()
+        label.setFrameOrigin(NSPoint(x: 59, y: (bar.bounds.height - label.frame.height) / 2))
+        bar.addSubview(label)
+    }
+
+    // 无边框窗口没有系统标题栏按钮，直接执行关闭与最小化。
+    override func performClose(_ sender: Any?) { close() }
+    override func performMiniaturize(_ sender: Any?) { miniaturize(sender) }
+}
+
+private final class PanelTitleBar: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
     }
 }
 
@@ -356,57 +435,10 @@ final class PlayerModel: ObservableObject {
     }
 }
 
-
-private struct WindowSetup: NSViewRepresentable {
-    final class WindowHook: NSView {
-        private var shortcutMonitor: Any?
-
-        override func viewWillMove(toWindow newWindow: NSWindow?) {
-            if let shortcutMonitor {
-                NSEvent.removeMonitor(shortcutMonitor)
-                self.shortcutMonitor = nil
-            }
-            super.viewWillMove(toWindow: newWindow)
-        }
-
-        private func handleShortcut(_ event: NSEvent) -> Bool {
-            guard let window, window.isKeyWindow, window.attachedSheet == nil,
-                  event.window === window, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
-            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            switch (modifiers, key) {
-            case (.command, "w"):
-                if !event.isARepeat { window.standardWindowButton(.closeButton)?.performClick(nil) }
-            case (.command, "m"):
-                if !event.isARepeat { window.performMiniaturize(nil) }
-            default:
-                return false
-            }
-            return true
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else { return }
-            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                self?.handleShortcut(event) == true ? nil : event
-            }
-            window.styleMask.remove(.resizable)
-            window.collectionBehavior.formUnion([.fullScreenNone, .fullScreenDisallowsTiling])
-            window.standardWindowButton(.zoomButton)?.removeFromSuperview()
-            guard let close = window.standardWindowButton(.closeButton) else { return }
-            close.target = NSApp
-            close.action = #selector(NSApplication.terminate(_:))
-        }
-    }
-
-    func makeNSView(context: Context) -> WindowHook { WindowHook(frame: .zero) }
-    func updateNSView(_ nsView: WindowHook, context: Context) {}
-}
-
 @MainActor
 private final class DebugConsoleWindowController: NSWindowController {
     init(model: PlayerModel) {
-        let window = NSWindow(
+        let window = PlayerWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1_520, height: 940),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -438,7 +470,7 @@ private final class DebugConsoleWindowController: NSWindowController {
 
 struct ControlPanelView: View {
     @EnvironmentObject private var model: PlayerModel
-        private let accent = Color(red: 0.40, green: 0.86, blue: 0.75)
+    private let accent = Color(red: 0.40, green: 0.86, blue: 0.75)
 
     var body: some View {
         ZStack {
