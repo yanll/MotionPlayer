@@ -11,7 +11,7 @@ xcrun swiftc -O -parse-as-library -swift-version 6 \
     -sdk "$SDK_PATH" -target arm64-apple-macos13.0 \
     Sources/MotionPlayer/*.swift \
     -o .build/release/MotionPlayer \
-    -framework AppKit -framework AVFoundation -framework Accelerate \
+    -framework AppKit -framework AVFoundation -framework Accelerate -framework CoreAudio \
     -framework SwiftUI -framework UniformTypeIdentifiers -framework QuartzCore
 APP_DIR="$PROJECT_ROOT/dist/MotionPlayer.app"
 CONTENTS_DIR="$APP_DIR/Contents"

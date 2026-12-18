@@ -41,45 +41,117 @@ final class PlayerModel: ObservableObject {
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
-    private let analyzer = RealtimeAudioAnalyzer()
+    @Published private(set) var isSystem = false
+    @Published private(set) var captureSeconds: Double = 0
+    private var systemSource: SystemSource?
+    private var fileTimer: DispatchSourceTimer?
+    private var generation = UUID()
+    private var capturingSince: TimeInterval = 0
+    private var hasFileTap = false
+    var sourceTitle: String { isSystem ? "系统音频" : title }
+    var canMonitor: Bool { isSystem || fileURL != nil }
+    var actionText: String { isSystem ? (isPlaying ? "停止采集" : "开始采集") : (isPlaying ? "暂停" : "播放") }
+    var actionIcon: String { isSystem ? (isPlaying ? "stop.fill" : "waveform") : (isPlaying ? "pause.fill" : "play.fill") }
     private var audioFile: AVAudioFile?
     private var timer: Timer?
     private var playbackAnchor: TimeInterval = 0
     private var clockAnchor = CACurrentMediaTime()
-    private var uiUpdatePending = false
     private var lastAnalysisDispatch = CACurrentMediaTime()
 
     var presentationTime: TimeInterval {
-        guard isPlaying else { return currentTime }
+        guard isPlaying, !isSystem else { return currentTime }
         return min(duration, max(0, playbackAnchor + CACurrentMediaTime() - clockAnchor))
     }
 
-    init() {
-        analyzer.onFeatures = { [weak self] features in
-            guard let self else { return }
-            let now = CACurrentMediaTime()
-            guard now - self.lastAnalysisDispatch >= (1.0 / 30.0) else { return }
-            self.lastAnalysisDispatch = now
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+    init() { engine.attach(playerNode) }
+
+    private func receiver() -> @Sendable (RealtimeAudioFeatures) -> Void {
+        let token = generation
+        return { @Sendable [weak self] features in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.isPlaying else { return }
+                let now = CACurrentMediaTime()
+                guard now - self.lastAnalysisDispatch >= 1.0 / 30.0 else { return }
+                self.lastAnalysisDispatch = now
                 self.analysis = features
                 self.analysisHistory.append(features)
                 if self.analysisHistory.count > 240 { self.analysisHistory.removeFirst(self.analysisHistory.count - 240) }
+                if self.isSystem {
+                    let status = features.silence ? "等待系统声音" : "正在采集系统音频"
+                    if self.inputStatus != status { self.inputStatus = status }
+                }
             }
         }
-        configureAudioGraph()
+    }
+
+    private func halt() {
+        generation = UUID()
+        if !isSystem, isPlaying { currentTime = presentationTime }
+        isPlaying = false
+        systemSource?.stop()
+        systemSource = nil
+        if hasFileTap {
+            playerNode.stop()
+            engine.mainMixerNode.removeTap(onBus: 0)
+            hasFileTap = false
+            engine.stop()
+            engine.disconnectNodeOutput(playerNode)
+        }
+        fileTimer?.cancel()
+        fileTimer = nil
+    }
+
+    private func clearSignal() {
+        analysisHistory.removeAll(keepingCapacity: true)
+        analysis = RealtimeAudioFeatures()
+        lastAnalysisDispatch = 0
+        captureSeconds = 0
+    }
+
+    func selectInput(system: Bool) {
+        guard isSystem != system else { return }
+        halt()
+        clearSignal()
+        isSystem = system
+        if system { startSystem() }
+        else { inputStatus = audioFile == nil ? "等待音频" : "已暂停" }
+    }
+
+    func stopSystem() {
+        guard isSystem else { return }
+        halt()
+        inputStatus = "采集已停止"
+    }
+
+    private func startSystem() {
+        guard #available(macOS 14.2, *) else {
+            inputStatus = "系统版本不支持"
+            errorMessage = "系统音频采集需要 macOS 14.2 或更高版本。"
+            return
+        }
+        clearSignal()
+        inputStatus = "正在连接系统音频"
+        let source = OutputTap()
+        systemSource = source
+        do {
+            let rate = try source.start(publish: receiver())
+            analysis = RealtimeAudioFeatures(sampleRate: rate, channelCount: 2)
+            capturingSince = CACurrentMediaTime()
+            isPlaying = true
+            inputStatus = "等待系统声音"
+        } catch {
+            stopSystem()
+            errorMessage = error.localizedDescription
+        }
     }
 
     func startClock() {
         guard timer == nil else { return }
         let next = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.currentTime = self.presentationTime
-                if self.duration > 0, self.currentTime >= self.duration - 0.02, self.isPlaying {
-                    self.isPlaying = false
-                    self.currentTime = self.duration
-                }
+                guard let self, self.isPlaying else { return }
+                if self.isSystem { self.captureSeconds = CACurrentMediaTime() - self.capturingSince }
+                else { self.currentTime = self.presentationTime }
             }
         }
         RunLoop.main.add(next, forMode: .common)
@@ -100,7 +172,10 @@ final class PlayerModel: ObservableObject {
         do {
             let file = try AVAudioFile(forReading: url)
             let format = file.processingFormat
-            playerNode.stop()
+            guard file.length > 0, format.sampleRate > 0 else { throw InputFailure("文件中没有可播放的音频。") }
+            halt()
+            clearSignal()
+            isSystem = false
             audioFile = file
             fileURL = url
             title = url.deletingPathExtension().lastPathComponent
@@ -111,10 +186,7 @@ final class PlayerModel: ObservableObject {
             isPlaying = false
             inputStatus = "已载入，等待播放"
             errorMessage = nil
-            analysisHistory.removeAll()
             analysis = RealtimeAudioFeatures(sampleRate: format.sampleRate, channelCount: Int(format.channelCount))
-            analyzer.reset(sampleRate: format.sampleRate, channelCount: Int(format.channelCount))
-            if !engine.isRunning { try engine.start() }
         } catch {
             errorMessage = "无法打开音频：\(error.localizedDescription)"
             inputStatus = "载入失败"
@@ -122,65 +194,85 @@ final class PlayerModel: ObservableObject {
     }
 
     func togglePlayback() {
+        if isSystem {
+            if isPlaying { stopSystem() } else { startSystem() }
+            return
+        }
         guard audioFile != nil else { chooseFile(); return }
         if isPlaying {
-            currentTime = presentationTime
-            playerNode.pause()
-            isPlaying = false
+            halt()
             inputStatus = "已暂停"
         } else {
             if currentTime >= duration { currentTime = 0 }
-            scheduleFromCurrentTime()
-            playerNode.play()
-            anchorPlayback(at: currentTime)
-            isPlaying = true
-            inputStatus = "实时解析中"
+            playFile()
         }
     }
 
     func seek(to time: TimeInterval) {
-        guard audioFile != nil else { return }
-        let clamped = min(max(0, time), duration)
-        currentTime = clamped
-        playbackAnchor = clamped
-        clockAnchor = CACurrentMediaTime()
-        if isPlaying {
-            scheduleFromCurrentTime()
-            playerNode.play()
+        guard !isSystem, audioFile != nil else { return }
+        let resume = isPlaying
+        currentTime = min(max(0, time), duration)
+        anchorPlayback(at: currentTime)
+        if resume {
+            if currentTime >= duration { finishPlayback() }
+            else { scheduleFromCurrentTime() }
         }
     }
 
     func skip(_ delta: TimeInterval) { seek(to: presentationTime + delta) }
+    private var segment = UUID()
 
-    func scheduleFromCurrentTime() {
-        guard let audioFile else { return }
-        playerNode.stop()
-        let sampleRate = audioFile.processingFormat.sampleRate
-        let startFrame = AVAudioFramePosition(max(0, min(Double(audioFile.length - 1), currentTime * sampleRate)))
-        let frames = AVAudioFrameCount(max(0, audioFile.length - startFrame))
-        guard frames > 0 else { return }
-        playerNode.scheduleSegment(audioFile, startingFrame: startFrame, frameCount: frames, at: nil) { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.isPlaying else { return }
-                self.isPlaying = false
-                self.currentTime = self.duration
-                self.inputStatus = "播放完成"
-            }
-        }
+    private func finishPlayback() {
+        halt()
+        currentTime = duration
+        inputStatus = "播放完成"
     }
 
-    private func configureAudioGraph() {
-        engine.attach(playerNode)
-        let mixer = engine.mainMixerNode
-        let format = mixer.outputFormat(forBus: 0)
-        engine.connect(playerNode, to: mixer, format: format)
-        let realtimeAnalyzer = analyzer
-        let sampleRate = format.sampleRate
-        mixer.installTap(onBus: 0, bufferSize: 512, format: format) { buffer, time in
-            let timestamp = time.sampleTime >= 0 && sampleRate > 0 ? Double(time.sampleTime) / sampleRate : CACurrentMediaTime()
-            realtimeAnalyzer.process(buffer: buffer, timestamp: timestamp)
+    private func scheduleFromCurrentTime() {
+        guard let file = audioFile else { return }
+        segment = UUID()
+        let token = segment, session = generation
+        playerNode.stop()
+        let start = min(file.length - 1, AVAudioFramePosition(currentTime * file.processingFormat.sampleRate))
+        let count = AVAudioFrameCount(clamping: file.length - start)
+        playerNode.scheduleSegment(file, startingFrame: start, frameCount: count, at: nil,
+                                   completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, session == self.generation, token == self.segment, !self.isSystem else { return }
+                self.finishPlayback()
+            }
         }
-        do { try engine.start() } catch { inputStatus = "音频引擎启动失败" }
+        playerNode.play()
+        anchorPlayback(at: currentTime)
+    }
+
+    private func playFile() {
+        guard let audioFile else { return }
+        let mixer = engine.mainMixerNode
+        engine.connect(playerNode, to: mixer, format: audioFile.processingFormat)
+        let format = mixer.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            errorMessage = "没有可用的声音输出设备。"
+            engine.disconnectNodeOutput(playerNode)
+            return
+        }
+        clearSignal()
+        let worker = AudioWorker(rate: format.sampleRate, publish: receiver())
+        let inbox = worker.inbox
+        mixer.installTap(onBus: 0, bufferSize: 512, format: format) { @Sendable buffer, _ in
+            inbox.push(buffer.audioBufferList)
+        }
+        hasFileTap = true
+        fileTimer = worker.start()
+        do {
+            try engine.start()
+            scheduleFromCurrentTime()
+            isPlaying = true
+            inputStatus = "实时解析中"
+        } catch {
+            halt()
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func anchorPlayback(at time: TimeInterval) {
@@ -201,13 +293,16 @@ struct ControlPanelView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     header
                     sourceSection
-                    HStack(alignment: .top, spacing: 18) {
+                    HStack(spacing: 18) {
                         transportSection
-                        liveSummarySection
+                        // The transport sets the row height. The summary fills its half
+                        // without resizing the row as the live readings change.
+                        Color.clear.overlay { liveSummarySection }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     analysisSection
                     HStack {
-                        Text("实时链路：AVAudioEngine → PCM Tap → FFT / 分频 / 瞬态 / 节拍估计")
+                        Text(model.isSystem ? "系统输出 → 实时分析  ·  仅在本机处理，不保存音频" : "实时链路：AVAudioEngine → PCM Tap → FFT / 分频 / 瞬态 / 节拍估计")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.42))
                         Spacer()
@@ -219,8 +314,8 @@ struct ControlPanelView: View {
                                 .foregroundStyle(Color.black.opacity(0.8))
                         }
                         .buttonStyle(.plain)
-                        .disabled(model.fileURL == nil)
-                        .opacity(model.fileURL == nil ? 0.45 : 1)
+                        .disabled(!model.canMonitor)
+                        .opacity(model.canMonitor ? 1 : 0.45)
                     }
                 }
                 .padding(28)
@@ -228,7 +323,8 @@ struct ControlPanelView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear { model.startClock() }
-        .alert("播放错误", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.stopSystem() }
+        .alert("音频输入", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("好", role: .cancel) { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
     }
@@ -252,21 +348,27 @@ struct ControlPanelView: View {
     }
 
     private var sourceSection: some View {
-        DebugCard(title: "INPUT / 音频输入", subtitle: "文件只作为播放源；分析发生在播放时的 PCM tap") {
+        DebugCard(title: "INPUT / 音频输入", subtitle: model.isSystem ? "实时分析其他应用的声音，音量和播放由原应用控制" : "选择本地文件，或直接采集系统正在播放的声音") {
             HStack(spacing: 14) {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(accent.opacity(0.12))
                     .frame(width: 46, height: 46)
-                    .overlay(Image(systemName: "waveform.path.ecg").foregroundStyle(accent))
+                    .overlay(Image(systemName: model.isSystem ? "speaker.wave.2.fill" : "waveform.path.ecg").foregroundStyle(accent))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(model.fileURL?.lastPathComponent ?? "未选择音频")
+                    Text(model.isSystem ? "系统音频" : (model.fileURL?.lastPathComponent ?? "未选择音频"))
                         .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
-                    Text(model.fileURL == nil ? "支持 MP3 / WAV / M4A / AAC / AIFF / CAF / FLAC" : model.artist)
+                    Text(model.isSystem ? (model.isPlaying ? String(format: "%.0f Hz · 2 ch · 系统输出", model.analysis.sampleRate) : "点击开始采集以连接系统输出") : (model.fileURL == nil ? "支持 MP3 / WAV / M4A / AAC / AIFF / CAF / FLAC" : model.artist))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.45))
                 }
                 Spacer()
+                Picker("音频输入", selection: Binding(get: { model.isSystem }, set: { model.selectInput(system: $0) })) {
+                    Text("本地文件").tag(false)
+                    Text("系统音频").tag(true)
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 192)
+                if !model.isSystem {
                 Button(action: model.chooseFile) {
                     Label("打开文件", systemImage: "folder")
                         .font(.system(size: 12, weight: .semibold))
@@ -275,12 +377,30 @@ struct ControlPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut("o", modifiers: .command)
+                }
             }
         }
     }
 
     private var transportSection: some View {
-        DebugCard(title: "TRANSPORT / 播放控制", subtitle: "实时解析在播放引擎 tap 上持续运行") {
+        DebugCard(title: model.isSystem ? "CAPTURE / 采集控制" : "TRANSPORT / 播放控制", subtitle: model.isSystem ? "停止采集不会暂停其他应用的播放" : "实时解析在播放引擎 tap 上持续运行") {
+            if model.isSystem {
+                VStack(alignment: .leading, spacing: 15) {
+                    HStack {
+                        Button(action: model.togglePlayback) {
+                            Label(model.actionText, systemImage: model.actionIcon)
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 15).padding(.vertical, 10)
+                                .background(accent, in: RoundedRectangle(cornerRadius: 7))
+                                .foregroundStyle(Color.black.opacity(0.8))
+                        }.buttonStyle(.plain).keyboardShortcut(.space, modifiers: [])
+                        Spacer()
+                        Text(formatTime(model.captureSeconds)).font(.system(size: 12, design: .monospaced)).foregroundStyle(accent)
+                    }
+                    Text(model.isPlaying && !model.analysis.silence ? "已接收系统声音 · 立体声" : "若没有信号，请检查「隐私与安全性」中的系统录音权限。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).frame(height: 20)
+                }
+            } else {
             VStack(spacing: 15) {
                 HStack(spacing: 10) {
                     Button { model.skip(-10) } label: { Image(systemName: "gobackward.10") }.transportButton()
@@ -301,20 +421,25 @@ struct ControlPanelView: View {
                     .tint(accent)
                     .disabled(model.fileURL == nil)
             }
+            }
         }
         .frame(maxWidth: .infinity)
     }
 
     private var liveSummarySection: some View {
         DebugCard(title: "LIVE SUMMARY / 当前快照", subtitle: "约 30 Hz UI 更新；音频线程独立采集") {
-            HStack(spacing: 22) {
+            HStack(spacing: 0) {
                 MetricValue(label: "RMS", value: db(model.analysis.rmsDB), color: accent)
+                Spacer(minLength: 12)
                 MetricValue(label: "PEAK", value: db(model.analysis.peakDB), color: Color.orange)
+                Spacer(minLength: 12)
                 MetricValue(label: "BASS", value: percent(model.analysis.bands[safe: 1] ?? 0), color: Color.orange)
+                Spacer(minLength: 12)
                 MetricValue(label: "BPM", value: model.analysis.bpm > 0 ? String(format: "%.0f", model.analysis.bpm) : "—", color: Color.blue)
             }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity)
     }
 
     private var analysisSection: some View {
@@ -382,16 +507,16 @@ struct DebugConsoleView: View {
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .tracking(1.2)
                     .foregroundStyle(accent)
-                Text(model.title)
+                Text(model.sourceTitle)
                     .font(.system(size: 17, weight: .semibold))
                     .lineLimit(1)
             }
             Spacer()
-            Text(model.isPlaying ? "LIVE" : "IDLE")
+            Text(model.isSystem ? model.inputStatus : (model.isPlaying ? "LIVE" : "IDLE"))
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(model.isPlaying ? accent : .white.opacity(0.4))
             Button(action: model.togglePlayback) {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: model.actionIcon).accessibilityLabel(model.actionText)
                     .frame(width: 30, height: 26)
                     .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
             }

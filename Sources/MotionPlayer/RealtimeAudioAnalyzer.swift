@@ -1,3 +1,4 @@
+import CoreAudio
 import AVFoundation
 import Accelerate
 import Foundation
@@ -50,7 +51,7 @@ struct RealtimeAudioFeatures: Sendable {
 }
 
 final class RealtimeAudioAnalyzer {
-    var onFeatures: ((RealtimeAudioFeatures) -> Void)?
+    var onFeatures: (@Sendable (RealtimeAudioFeatures) -> Void)?
 
     private let fftSize: Int
     private let hopSize: Int
@@ -268,8 +269,10 @@ final class RealtimeAudioAnalyzer {
         let peakDB = max(-78, 20 * log10(max(0.000_01, peak)))
         let rmsDB = max(-78, 20 * log10(max(0.000_01, rms)))
         let activity = min(1, normalizedFlux * 1.8 + min(1, onset * 0.6) + min(1, hitBands.reduce(0, +) / 3))
-        let now = CACurrentMediaTime()
-        let processingLatency = max(0, (now - timestamp) * 1000)
+        // AVAudioTime.sampleTime and CACurrentMediaTime use different clocks, so they
+        // cannot be subtracted directly. Report the deterministic analysis-window
+        // latency instead of a meaningless wall-clock delta.
+        let processingLatency = Double(fftSize + hopSize) / sampleRate * 1000
         lastFeatureTime = timestamp
         return RealtimeAudioFeatures(
             timestamp: timestamp,
@@ -368,4 +371,169 @@ final class RealtimeAudioAnalyzer {
         guard !sorted.isEmpty else { return 0 }
         return sorted[sorted.count / 2]
     }
+}
+
+// MARK: - Real-time PCM input and system audio capture
+
+// Only the IO callback writes. The consumer copies complete hops while holding
+// the lock briefly. Drop a block on contention rather than blocking Core Audio.
+final class AudioInbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let capacity = 16384
+    private var left = [Float](repeating: 0, count: 16384)
+    private var right = [Float](repeating: 0, count: 16384)
+    private var head = 0, tail = 0, available = 0
+
+    func push(_ list: UnsafePointer<AudioBufferList>) {
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+        guard let first = buffers.first, let base = first.mData, first.mNumberChannels > 0 else { return }
+        let stride = Int(first.mNumberChannels)
+        let l = base.assumingMemoryBound(to: Float.self)
+        let r: UnsafeMutablePointer<Float>
+        var count = Int(first.mDataByteSize) / (4 * stride)
+        if stride > 1 {
+            r = l.advanced(by: 1)
+        } else if buffers.count >= 2, let second = buffers[1].mData {
+            r = second.assumingMemoryBound(to: Float.self)
+            count = min(count, Int(buffers[1].mDataByteSize) / 4)
+        } else { r = l }
+        guard count > 0, lock.try() else { return }
+        defer { lock.unlock() }
+        for i in max(0, count - capacity)..<count {
+            left[head] = l[i * stride]
+            right[head] = r[i * stride]
+            head = (head + 1) % capacity
+        }
+        available = min(capacity, available + count)
+        tail = (head + capacity - available) % capacity
+    }
+
+    func pull(into buffer: AVAudioPCMBuffer) -> Bool {
+        guard let data = buffer.floatChannelData else { return false }
+        let size = Int(buffer.frameCapacity)
+        lock.lock()
+        defer { lock.unlock() }
+        guard available >= size else { return false }
+        for i in 0..<size {
+            data[0][i] = left[tail]
+            data[1][i] = right[tail]
+            tail = (tail + 1) % capacity
+        }
+        buffer.frameLength = buffer.frameCapacity
+        available -= size
+        return true
+    }
+}
+
+// All mutable DSP state belongs to this session's serial analysis queue.
+final class AudioWorker: Sendable {
+    let inbox = AudioInbox()
+    private let queue = DispatchQueue(label: "MotionPlayer.analysis", qos: .userInitiated)
+    private let rate: Double
+    private let publish: @Sendable (RealtimeAudioFeatures) -> Void
+    init(rate: Double, publish: @escaping @Sendable (RealtimeAudioFeatures) -> Void) {
+        self.rate = rate
+        self.publish = publish
+    }
+
+    func start() -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let rate = self.rate, inbox = self.inbox, publish = self.publish
+        let analyzer = RealtimeAudioAnalyzer()
+        analyzer.reset(sampleRate: rate, channelCount: 2)
+        analyzer.onFeatures = publish
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
+        let hop = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+        var frame: Int64 = 0
+        timer.setEventHandler {
+            for _ in 0..<8 {
+                guard inbox.pull(into: hop) else { break }
+                frame += 512
+                analyzer.process(buffer: hop, timestamp: Double(frame) / rate)
+            }
+        }
+        timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+        timer.resume()
+        return timer
+    }
+}
+
+struct InputFailure: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+protocol SystemSource: AnyObject {
+    func stop()
+}
+
+@available(macOS 14.2, *)
+final class OutputTap: SystemSource {
+    private var tap: AudioObjectID = 0
+    private var device: AudioObjectID = 0
+    private var proc: AudioDeviceIOProcID?
+    private let ioQueue = DispatchQueue(label: "MotionPlayer.systemIO", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+
+    private func check(_ status: OSStatus, _ step: String) throws {
+        if status != noErr { throw InputFailure(step + "失败（" + String(status) + "）。请检查系统录音权限和声音输出设备。") }
+    }
+
+    func start(publish: @escaping @Sendable (RealtimeAudioFeatures) -> Void) throws -> Double {
+        var pid = getpid(), selfID: AudioObjectID = 0
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr,
+                                              UInt32(MemoryLayout<pid_t>.size), &pid, &size, &selfID)
+        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: status == noErr && selfID != 0 ? [selfID] : [])
+        description.name = "Motion Player · 系统音频"
+        description.uuid = UUID()
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+        try check(AudioHardwareCreateProcessTap(description, &tap), "创建音频采集")
+        var stream = AudioStreamBasicDescription()
+        addr.mSelector = kAudioTapPropertyFormat
+        size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        try check(AudioObjectGetPropertyData(tap, &addr, 0, nil, &size, &stream), "读取系统音频格式")
+        guard stream.mFormatID == kAudioFormatLinearPCM, stream.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              stream.mBitsPerChannel == 32, stream.mSampleRate > 0 else { throw InputFailure("系统输出格式不可用，请切换声音输出设备后重试。") }
+        let settings: [String: Any] = [
+            kAudioAggregateDeviceNameKey: description.name,
+            kAudioAggregateDeviceUIDKey: "com.motionplayer.capture." + UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString,
+                                               kAudioSubTapDriftCompensationKey: true] as [String: Any]]
+        ]
+        try check(AudioHardwareCreateAggregateDevice(settings as CFDictionary, &device), "连接系统声音")
+        var rate = stream.mSampleRate
+        addr.mSelector = kAudioDevicePropertyNominalSampleRate
+        size = UInt32(MemoryLayout<Double>.size)
+        try check(AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &rate), "读取采样率")
+        guard rate.isFinite, rate >= 8000, rate <= 384000 else { throw InputFailure("系统采样率不可用。") }
+        let worker = AudioWorker(rate: rate, publish: publish)
+        let inbox = worker.inbox
+        try check(AudioDeviceCreateIOProcIDWithBlock(&proc, device, ioQueue) { @Sendable _, input, _, _, _ in
+            inbox.push(input)
+        }, "注册音频回调")
+        guard let proc else { throw InputFailure("无法连接系统音频回调。") }
+        try check(AudioDeviceStart(device, proc), "启动系统音频")
+        timer = worker.start()
+        return rate
+    }
+
+    func stop() {
+        if let proc {
+            AudioDeviceStop(device, proc)
+            AudioDeviceDestroyIOProcID(device, proc)
+            self.proc = nil
+        }
+        timer?.cancel()
+        timer = nil
+        if device != 0 { AudioHardwareDestroyAggregateDevice(device); device = 0 }
+        if tap != 0 { AudioHardwareDestroyProcessTap(tap); tap = 0 }
+    }
+    deinit { stop() }
 }
