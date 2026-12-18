@@ -295,8 +295,7 @@ struct ControlPanelView: View {
                     sourceSection
                     HStack(spacing: 18) {
                         transportSection
-                        // The transport sets the row height. The summary fills its half
-                        // without resizing the row as the live readings change.
+                        // 播放控制区确定这一行的高度；实时快照填满另一半，数值变化时不改变行高。
                         Color.clear.overlay { liveSummarySection }
                     }
                     .fixedSize(horizontal: false, vertical: true)

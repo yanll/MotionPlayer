@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-// Compile with Sources/MotionPlayer/SpectrogramTiles.swift; no audio hardware required.
+// 与 Sources/MotionPlayer/SpectrogramTiles.swift 一起编译；检查过程不依赖音频硬件。
 @main
 struct CheckSpectrumRendering {
     static func main() {
@@ -18,7 +18,7 @@ struct CheckSpectrumRendering {
         precondition(tiles.count == 6 && tiles.last?.columnCount == 881, "Incomplete final tile")
         precondition(SpectrogramTiles.make(samples: [], bandCount: bands).isEmpty)
 
-        // Validate pixel orientation, silence transparency and continuity across tile boundaries.
+        // 检查像素方向、静音透明度和分块边界处的数据连续性。
         for column in [0, 1, 1_023, 1_024, 1_025, 6_000] {
             let tile = tiles[column / SpectrogramTiles.columnsPerTile]
             let bytes = tile.image.dataProvider!.data! as Data

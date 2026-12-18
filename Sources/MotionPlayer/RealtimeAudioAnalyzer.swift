@@ -269,9 +269,7 @@ final class RealtimeAudioAnalyzer {
         let peakDB = max(-78, 20 * log10(max(0.000_01, peak)))
         let rmsDB = max(-78, 20 * log10(max(0.000_01, rms)))
         let activity = min(1, normalizedFlux * 1.8 + min(1, onset * 0.6) + min(1, hitBands.reduce(0, +) / 3))
-        // AVAudioTime.sampleTime and CACurrentMediaTime use different clocks, so they
-        // cannot be subtracted directly. Report the deterministic analysis-window
-        // latency instead of a meaningless wall-clock delta.
+        // 音频帧时间与单调时钟采用不同时间基准，不能直接相减；此处报告分析窗口对应的确定性时长。
         let processingLatency = Double(fftSize + hopSize) / sampleRate * 1000
         lastFeatureTime = timestamp
         return RealtimeAudioFeatures(
@@ -373,10 +371,9 @@ final class RealtimeAudioAnalyzer {
     }
 }
 
-// MARK: - Real-time PCM input and system audio capture
+// MARK: - 实时 PCM 输入与系统音频采集
 
-// Only the IO callback writes. The consumer copies complete hops while holding
-// the lock briefly. Drop a block on contention rather than blocking Core Audio.
+// 仅音频输入回调写入环形缓冲区。分析端短暂持锁复制完整数据块；若锁正被占用则丢弃该块，避免阻塞 Core Audio。
 final class AudioInbox: @unchecked Sendable {
     private let lock = NSLock()
     private let capacity = 16384
@@ -425,7 +422,7 @@ final class AudioInbox: @unchecked Sendable {
     }
 }
 
-// All mutable DSP state belongs to this session's serial analysis queue.
+// 每个音频会话的可变数字信号处理状态只在其串行分析队列中访问。
 final class AudioWorker: Sendable {
     let inbox = AudioInbox()
     private let queue = DispatchQueue(label: "MotionPlayer.analysis", qos: .userInitiated)
