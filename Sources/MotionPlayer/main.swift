@@ -20,6 +20,7 @@ private final class AppMenuDelegate: NSObject, NSApplicationDelegate {
         clearMainMenu()
     }
 
+
     private func clearMainMenu() {
         // 直接替换为没有任何顶级菜单的 NSMenu，不隐藏、不监听、不保留自动插入的菜单。
         NSApp.mainMenu = NSMenu()
@@ -35,21 +36,11 @@ struct MotionPlayerApp: App {
         WindowGroup {
             ControlPanelView()
                 .environmentObject(model)
-                .background(WindowSetup(role: .controlPanel))
+                .background(WindowSetup())
                 .frame(width: 800, height: 600)
-                .windowInteractions(for: .controlPanel)
         }
         .windowResizability(.contentSize)
-
-        Window("实时音频调试台", id: "effect") {
-            DebugConsoleView()
-                .environmentObject(model)
-                .background(WindowSetup(role: .debugConsole))
-                .frame(minWidth: 1_160, minHeight: 760)
-                .windowInteractions(for: .debugConsole)
-        }
-        .windowResizability(.contentMinSize)
-        .defaultSize(width: 1_520, height: 940)
+        .commandsRemoved()
     }
 }
 
@@ -121,6 +112,7 @@ final class PlayerModel: ObservableObject {
     private var playbackAnchor: TimeInterval = 0
     private var clockAnchor = CACurrentMediaTime()
     private var pendingFeatures = LatestFeatureInbox()
+    private var debugWindowController: DebugConsoleWindowController?
 
     var presentationTime: TimeInterval {
         guard isPlaying, !isSystem else { return currentTime }
@@ -128,6 +120,16 @@ final class PlayerModel: ObservableObject {
     }
 
     init() { engine.attach(playerNode) }
+
+    func openDebugConsole() {
+        if let debugWindowController {
+            debugWindowController.present()
+            return
+        }
+        let controller = DebugConsoleWindowController(model: self)
+        debugWindowController = controller
+        controller.present()
+    }
 
     private func receiver() -> @Sendable (RealtimeAudioFeatures) -> Void {
         let token = generation
@@ -355,27 +357,8 @@ final class PlayerModel: ObservableObject {
 }
 
 
-private extension View {
-    @ViewBuilder
-    func windowInteractions(for role: WindowSetup.Role) -> some View {
-        if #available(macOS 15.0, *) {
-            if role == .controlPanel {
-                self.windowResizeBehavior(.disabled).windowFullScreenBehavior(.disabled)
-            } else {
-                self.windowResizeBehavior(.enabled).windowFullScreenBehavior(.enabled)
-            }
-        } else {
-            self
-        }
-    }
-}
-
 private struct WindowSetup: NSViewRepresentable {
-    enum Role { case controlPanel, debugConsole }
-    let role: Role
-
     final class WindowHook: NSView {
-        var role: Role = .controlPanel
         private var shortcutMonitor: Any?
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -386,7 +369,6 @@ private struct WindowSetup: NSViewRepresentable {
             super.viewWillMove(toWindow: newWindow)
         }
 
-        // 标准菜单已移除，窗口命令由当前窗口处理，文件对话框沿用系统快捷键。
         private func handleShortcut(_ event: NSEvent) -> Bool {
             guard let window, window.isKeyWindow, window.attachedSheet == nil,
                   event.window === window, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
@@ -396,8 +378,6 @@ private struct WindowSetup: NSViewRepresentable {
                 if !event.isARepeat { window.standardWindowButton(.closeButton)?.performClick(nil) }
             case (.command, "m"):
                 if !event.isARepeat { window.performMiniaturize(nil) }
-            case ([.command, .control], "f") where role == .debugConsole:
-                if !event.isARepeat { window.toggleFullScreen(nil) }
             default:
                 return false
             }
@@ -410,39 +390,55 @@ private struct WindowSetup: NSViewRepresentable {
             shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 self?.handleShortcut(event) == true ? nil : event
             }
-            var behavior = window.collectionBehavior
-            if role == .debugConsole {
-                window.styleMask.insert(.resizable)
-                behavior.subtract([.fullScreenNone, .fullScreenAuxiliary, .fullScreenDisallowsTiling])
-                behavior.insert(.fullScreenPrimary)
-                window.collectionBehavior = behavior
-                window.standardWindowButton(.zoomButton)?.isEnabled = true
-                return
-            }
-
             window.styleMask.remove(.resizable)
-            behavior.subtract([.fullScreenPrimary, .fullScreenAuxiliary, .fullScreenAllowsTiling])
-            behavior.formUnion([.fullScreenNone, .fullScreenDisallowsTiling])
-            window.collectionBehavior = behavior
+            window.collectionBehavior.formUnion([.fullScreenNone, .fullScreenDisallowsTiling])
             window.standardWindowButton(.zoomButton)?.removeFromSuperview()
-            guard let button = window.standardWindowButton(.closeButton) else { return }
-            button.target = NSApp
-            button.action = #selector(NSApplication.terminate(_:))
+            guard let close = window.standardWindowButton(.closeButton) else { return }
+            close.target = NSApp
+            close.action = #selector(NSApplication.terminate(_:))
         }
     }
 
-    func makeNSView(context: Context) -> WindowHook {
-        let hook = WindowHook(frame: .zero)
-        hook.role = role
-        return hook
-    }
+    func makeNSView(context: Context) -> WindowHook { WindowHook(frame: .zero) }
     func updateNSView(_ nsView: WindowHook, context: Context) {}
+}
+
+@MainActor
+private final class DebugConsoleWindowController: NSWindowController {
+    init(model: PlayerModel) {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_520, height: 940),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        super.init(window: window)
+
+        window.title = "实时音频调试台"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .visible
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 1_160, height: 760)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: DebugConsoleView().environmentObject(model))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+
+    func present() {
+        guard let window else { return }
+        if !window.isVisible { window.center() }
+        showWindow(nil)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 }
 
 struct ControlPanelView: View {
     @EnvironmentObject private var model: PlayerModel
-    @Environment(\.openWindow) private var openWindow
-    private let accent = Color(red: 0.40, green: 0.86, blue: 0.75)
+        private let accent = Color(red: 0.40, green: 0.86, blue: 0.75)
 
     var body: some View {
         ZStack {
@@ -565,7 +561,7 @@ struct ControlPanelView: View {
                 ConfigLine(label: "BANDS", value: "\(AnalysisConfig.bandsHz.count) bands")
                 ConfigLine(label: "HISTORY", value: "\(AnalysisConfig.historyFrames) frames")
                 Spacer(minLength: 0)
-                Button { openWindow(id: "effect") } label: {
+                Button { model.openDebugConsole() } label: {
                     Label("打开实时音频调试台", systemImage: "rectangle.split.3x3")
                         .font(.system(size: 12, weight: .semibold))
                         .padding(.horizontal, 14).padding(.vertical, 9)
