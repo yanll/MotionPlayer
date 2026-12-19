@@ -69,7 +69,8 @@ private final class ControlPanelWindow: PlayerWindow {
     init(model: PlayerModel) {
         let size = NSSize(width: 800, height: 600)
         let frame = NSRect(x: 0, y: 0, width: size.width, height: size.height + 32)
-        super.init(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        // 自绘标题栏的按钮样式不会给窗口本身启用最小化。
+        super.init(contentRect: frame, styleMask: [.borderless, .miniaturizable], backing: .buffered, defer: false)
         title = "MotionPlayer"
         isReleasedWhenClosed = false
         appearance = NSAppearance(named: .darkAqua)
@@ -116,7 +117,7 @@ private final class PanelTitleBar: NSView {
         guard let close = NSWindow.standardWindowButton(.closeButton, for: style),
               let minimize = NSWindow.standardWindowButton(.miniaturizeButton, for: style) else { return }
         close.action = #selector(NSWindow.performClose(_:))
-        minimize.action = #selector(NSWindow.performMiniaturize(_:))
+        minimize.action = #selector(NSWindow.miniaturize(_:))
         for (button, x) in [(close, CGFloat(10)), (minimize, CGFloat(33))] {
             button.target = panel
             button.setFrameOrigin(NSPoint(x: x, y: bounds.midY - button.frame.height / 2))
